@@ -1,43 +1,51 @@
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
-
+import 'config.dart';
 class RegisterScreen extends StatefulWidget {
   @override
-  State<RegisterScreen> createState() => _RegisterScreenState();
+  _RegisterScreenState createState() => _RegisterScreenState();
 }
 
 class _RegisterScreenState extends State<RegisterScreen> {
   final _formKey = GlobalKey<FormState>();
-  String username = '';
-  String password = '';
-  String confirmPassword = '';
+  final _usernameController = TextEditingController();
+  final _passwordController = TextEditingController();
+  final _confirmPasswordController = TextEditingController();
+  bool _isLoading = false;
 
   Future<void> _register() async {
-    if (_formKey.currentState!.validate()) {
-  final url = Uri.parse('http://192.168.10.1:3000/api/register');
-      try {
-        final res = await http.post(
-          url,
-          headers: {'Content-Type': 'application/json'},
-          body: jsonEncode({'username': username, 'password': password}),
-        );
-        final data = jsonDecode(res.body);
-        if (res.statusCode == 200) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Đăng ký thành công!')),
-          );
-          Navigator.pop(context);
-        } else {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(data['message'] ?? 'Lỗi đăng ký')),
-          );
-        }
-      } catch (e) {
+    if (!_formKey.currentState!.validate()) return;
+
+    setState(() => _isLoading = true);
+
+    try {
+      final response = await http.post(
+        Uri.parse('${Config.apiUrl}/api/register'),
+        headers: {'Content-Type': 'application/json'},
+        body: json.encode({
+          'username': _usernameController.text,
+          'password': _passwordController.text,
+        }),
+      );
+
+      if (response.statusCode == 201) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Lỗi kết nối server!')),
+          SnackBar(content: Text('Đăng ký thành công!')),
+        );
+        Navigator.pop(context); // Quay lại màn hình đăng nhập
+      } else {
+        final error = json.decode(response.body);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(error['message'] ?? 'Đăng ký thất bại')),
         );
       }
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Lỗi kết nối server!')),
+      );
+    } finally {
+      setState(() => _isLoading = false);
     }
   }
 
@@ -45,42 +53,74 @@ class _RegisterScreenState extends State<RegisterScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text('Đăng ký tài khoản'),
+        title: Text('Đăng ký'),
         leading: IconButton(
           icon: Icon(Icons.arrow_back),
           onPressed: () => Navigator.pop(context),
         ),
       ),
       body: Padding(
-        padding: const EdgeInsets.all(16.0),
+        padding: EdgeInsets.all(16.0),
         child: Form(
           key: _formKey,
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               TextFormField(
-                decoration: InputDecoration(labelText: 'Tên đăng nhập'),
-                onChanged: (val) => username = val,
-                validator: (val) => val == null || val.isEmpty ? 'Nhập tên đăng nhập' : null,
+                controller: _usernameController,
+                decoration: InputDecoration(
+                  labelText: 'Tên đăng nhập',
+                  border: OutlineInputBorder(),
+                ),
+                validator: (value) {
+                  if (value?.isEmpty ?? true) {
+                    return 'Vui lòng nhập tên đăng nhập';
+                  }
+                  return null;
+                },
               ),
               SizedBox(height: 16),
               TextFormField(
-                decoration: InputDecoration(labelText: 'Mật khẩu'),
+                controller: _passwordController,
+                decoration: InputDecoration(
+                  labelText: 'Mật khẩu',
+                  border: OutlineInputBorder(),
+                ),
                 obscureText: true,
-                onChanged: (val) => password = val,
-                validator: (val) => val == null || val.length < 6 ? 'Mật khẩu tối thiểu 6 ký tự' : null,
+                validator: (value) {
+                  if (value?.isEmpty ?? true) {
+                    return 'Vui lòng nhập mật khẩu';
+                  }
+                  return null;
+                },
               ),
               SizedBox(height: 16),
               TextFormField(
-                decoration: InputDecoration(labelText: 'Nhập lại mật khẩu'),
+                controller: _confirmPasswordController,
+                decoration: InputDecoration(
+                  labelText: 'Xác nhận mật khẩu',
+                  border: OutlineInputBorder(),
+                ),
                 obscureText: true,
-                onChanged: (val) => confirmPassword = val,
-                validator: (val) => val != password ? 'Mật khẩu không khớp' : null,
+                validator: (value) {
+                  if (value?.isEmpty ?? true) {
+                    return 'Vui lòng xác nhận mật khẩu';
+                  }
+                  if (value != _passwordController.text) {
+                    return 'Mật khẩu không khớp';
+                  }
+                  return null;
+                },
               ),
               SizedBox(height: 24),
               ElevatedButton(
-                onPressed: _register,
-                child: Text('Đăng ký'),
+                onPressed: _isLoading ? null : _register,
+                child: _isLoading
+                    ? CircularProgressIndicator()
+                    : Text('Đăng ký'),
+                style: ElevatedButton.styleFrom(
+                  minimumSize: Size(double.infinity, 48),
+                ),
               ),
             ],
           ),
