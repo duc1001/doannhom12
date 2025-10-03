@@ -1,15 +1,20 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
-import '../call_signaling.dart';
 import 'dart:async';
+import '../call_signaling.dart';
+
 class VideoCallScreen extends StatefulWidget {
-  final List<String> participants;
   final String currentUser;
+  final List<String> participants;
+  final String roomId;
+  final bool isInitiator;
 
   const VideoCallScreen({
-    Key? key,
-    required this.participants,
     required this.currentUser,
+    required this.participants,
+    required this.roomId,
+    required this.isInitiator,
+    Key? key,
   }) : super(key: key);
 
   @override
@@ -17,221 +22,194 @@ class VideoCallScreen extends StatefulWidget {
 }
 
 class _VideoCallScreenState extends State<VideoCallScreen> {
-  final RTCVideoRenderer _localRenderer = RTCVideoRenderer();
-  final RTCVideoRenderer _remoteRenderer = RTCVideoRenderer();
+  final _localRenderer = RTCVideoRenderer();
   final Map<String, RTCVideoRenderer> _remoteRenderers = {};
-  MediaStream? _localStream;
-  bool _camOn = false;
-  bool _micOn = true;
-  bool _is1v1 = false;
+  late List<String> _participants;
   StreamSubscription? _remoteSub;
+  bool _micEnabled = true;
+  bool _camEnabled = true;
 
   @override
   void initState() {
     super.initState();
-    _is1v1 = widget.participants.length == 2;
-    _initCall();
+    _participants = List<String>.from(widget.participants);
+
+    _setupCall();
+
+    // Listen for user join/leave events
+    InAppSignaling().socket?.on('user_joined', _onUserJoined);
+    InAppSignaling().socket?.on('user_left', _onUserLeft);
   }
 
-  Future<void> _initCall() async {
-    await _localRenderer.initialize();
-    await _remoteRenderer.initialize();
-
-    // initialize signaling and local stream
-    await InAppSignaling().init(widget.currentUser);
-    await InAppSignaling().startLocalStream();
-    _localStream = InAppSignaling().localStream;
-
-    // fallback: if signaling didn't provide local stream, get from navigator
-    if (_localStream == null) {
-      final stream = await navigator.mediaDevices.getUserMedia({
-        'audio': true,
-        'video': {'facingMode': 'user'},
-      });
-      _localStream = stream;
-    }
-
-    // set local preview
-    _localRenderer.srcObject = _localStream;
+  void _onUserJoined(dynamic data) {
+    final participants = List<String>.from(data['participants'] ?? []);
+    if (!participants.contains(widget.currentUser)) return;
     setState(() {
-      _camOn = true;
-      _micOn = _localStream?.getAudioTracks().isNotEmpty ?? true;
+      _participants = participants;
     });
+  }
 
-    // listen remote streams (both 1-1 and group)
-    _remoteSub = InAppSignaling().onRemoteStream.listen((entry) async {
-      final remoteName = entry.key;
-      final remoteStream = entry.value;
-      if (!mounted) return;
+  void _onUserLeft(dynamic data) {
+    final username = data['username'];
+    setState(() {
+      _removeRemoteRenderer(username);
+      _participants.remove(username);
+    });
+  }
 
-      if (_is1v1) {
-        // single remote renderer
-        _remoteRenderer.srcObject = remoteStream;
-      } else {
-        // group: keep renderers per remote user
-        var renderer = _remoteRenderers[remoteName];
-        if (renderer == null) {
-          renderer = RTCVideoRenderer();
-          await renderer.initialize();
-          _remoteRenderers[remoteName] = renderer;
+  Future<void> _setupCall() async {
+    try {
+      await _localRenderer.initialize();
+      await InAppSignaling().startLocalStream();
+      _localRenderer.srcObject = InAppSignaling().localStream;
+
+      setState(() => _camEnabled = InAppSignaling().localStream?.getVideoTracks().first.enabled ?? false);
+      setState(() => _micEnabled = InAppSignaling().localStream?.getAudioTracks().first.enabled ?? false);
+
+      _remoteSub = InAppSignaling().onRemoteStream.listen(_handleRemoteStream);
+
+      if (widget.isInitiator) {
+        final others = _participants.where((p) => p != widget.currentUser);
+        for (final other in others) {
+          await InAppSignaling().initiateCall(other, widget.roomId);
         }
-        renderer.srcObject = remoteStream;
       }
-      setState(() {});
-    });
-
-    // Determine caller role: if currentUser is first in participants, act as caller/initiator
-    final isCaller = widget.participants.isNotEmpty && widget.participants.first == widget.currentUser;
-
-    if (_is1v1) {
-      final other = widget.participants.firstWhere((p) => p != widget.currentUser, orElse: () => '');
-      if (isCaller && other.isNotEmpty) {
-        // initiate call to other user
-        await InAppSignaling().callUser(other);
-      }
-    } else {
-      // group call: if caller, create a roomId and invite/join
-      if (isCaller) {
-        final roomId = '${widget.currentUser}-${DateTime.now().millisecondsSinceEpoch}';
-        // start group call: signaling will join room and create peers to participants
-        await InAppSignaling().startGroupCall(roomId, widget.participants);
-      } else {
-        // non-caller should join room when they accept invite (handled by signaling acceptInvite)
-        // optionally we could auto-join if room info passed in participants map/args
-      }
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Error setting up call: $e'))
+      );
     }
   }
 
-  void _toggleCamera() {
-    if (_localStream == null) return;
-    final videoTrack = _localStream!.getVideoTracks().isNotEmpty ? _localStream!.getVideoTracks().first : null;
-    if (videoTrack != null) {
-      final enabled = videoTrack.enabled;
-      videoTrack.enabled = !enabled;
-      setState(() {
-        _camOn = videoTrack.enabled;
-      });
+  void _handleRemoteStream(MapEntry<String, MediaStream> entry) async {
+    if (!mounted) return;
+    try {
+      if (_remoteRenderers.containsKey(entry.key)) {
+        _remoteRenderers[entry.key]?.srcObject = entry.value;
+      } else {
+        final renderer = RTCVideoRenderer();
+        await renderer.initialize();
+        renderer.srcObject = entry.value;
+        setState(() => _remoteRenderers[entry.key] = renderer);
+      }
+    } catch (e) {
+      print('❌ Error handling remote stream: $e');
     }
   }
 
   void _toggleMic() {
-    if (_localStream == null) return;
-    final audioTrack = _localStream!.getAudioTracks().isNotEmpty ? _localStream!.getAudioTracks().first : null;
-    if (audioTrack != null) {
-      final enabled = audioTrack.enabled;
-      audioTrack.enabled = !enabled;
-      setState(() {
-        _micOn = audioTrack.enabled;
-      });
+    final stream = InAppSignaling().localStream;
+    final tracks = stream?.getAudioTracks();
+    if (tracks?.isNotEmpty ?? false) {
+      tracks!.first.enabled = !tracks.first.enabled;
+      setState(() => _micEnabled = tracks.first.enabled);
     }
+  }
+
+  void _toggleCamera() {
+    final stream = InAppSignaling().localStream;
+    final tracks = stream?.getVideoTracks();
+    if (tracks?.isNotEmpty ?? false) {
+      tracks!.first.enabled = !tracks.first.enabled;
+      setState(() => _camEnabled = tracks.first.enabled);
+    }
+  }
+
+  void _endCall() {
+    Navigator.of(context).pop();
+  }
+
+  void _removeRemoteRenderer(String username) {
+    final renderer = _remoteRenderers.remove(username);
+    renderer?.dispose();
   }
 
   @override
   void dispose() {
     _remoteSub?.cancel();
     _localRenderer.dispose();
-    _remoteRenderer.dispose();
-    for (final r in _remoteRenderers.values) {
-      r.dispose();
+    for (final renderer in _remoteRenderers.values) {
+      renderer.dispose();
     }
     _remoteRenderers.clear();
-    InAppSignaling().dispose();
+    InAppSignaling().socket?.off('user_joined', _onUserJoined);
+    InAppSignaling().socket?.off('user_left', _onUserLeft);
+    InAppSignaling().leaveRoom(widget.roomId);
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final isGroupCall = widget.participants.length > 2;
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(isGroupCall ? 'Room Call' : '1-1 Call'),
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back),
-          onPressed: () => Navigator.pop(context),
+    return WillPopScope(
+      onWillPop: () async {
+        _endCall();
+        return false;
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text('Video Call (${_participants.length} người)'),
+          leading: IconButton(
+            icon: Icon(Icons.call_end),
+            color: Colors.red,
+            onPressed: _endCall,
+          ),
+          actions: [
+            IconButton(
+              icon: Icon(_micEnabled ? Icons.mic : Icons.mic_off),
+              onPressed: _toggleMic,
+            ),
+            IconButton(
+              icon: Icon(_camEnabled ? Icons.videocam : Icons.videocam_off),
+              onPressed: _toggleCamera,
+            ),
+          ],
+        ),
+        body: Column(
+          children: [
+            Expanded(
+              child: GridView.count(
+                crossAxisCount: 2,
+                children: [
+                  _buildVideoWidget(_localRenderer, isLocal: true, username: widget.currentUser),
+                  ..._participants
+                      .where((u) => u != widget.currentUser)
+                      .map((u) => _buildVideoWidget(_remoteRenderers[u], username: u))
+                      .toList(),
+                ],
+              ),
+            ),
+          ],
         ),
       ),
-      body: Column(
+    );
+  }
+
+  Widget _buildVideoWidget(RTCVideoRenderer? renderer, {bool isLocal = false, String? username}) {
+    if (renderer == null) {
+      return Card(
+        margin: EdgeInsets.all(8),
+        child: Center(child: Text(username ?? '', style: TextStyle(color: Colors.grey))),
+      );
+    }
+    return Card(
+      margin: EdgeInsets.all(8),
+      child: Stack(
         children: [
-          Container(
-            padding: const EdgeInsets.all(16),
-            alignment: Alignment.centerLeft,
-            child: const Text('Thành viên tham gia:', style: TextStyle(fontWeight: FontWeight.bold)),
+          RTCVideoView(
+            renderer,
+            mirror: isLocal,
+            objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
           ),
-          Expanded(
-            child: ListView.builder(
-              itemCount: widget.participants.length,
-              itemBuilder: (context, index) {
-                return ListTile(
-                  leading: const Icon(Icons.person),
-                  title: Text(widget.participants[index]),
-                );
-              },
-            ),
-          ),
-          if (_is1v1) ...[
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-              children: [
-                Container(
-                  width: 150,
-                  height: 200,
-                  decoration: BoxDecoration(border: Border.all(color: Colors.blueAccent)),
-                  child: _camOn
-                      ? RTCVideoView(_localRenderer, mirror: true)
-                      : const Center(child: CircularProgressIndicator()),
-                ),
-                Container(
-                  width: 150,
-                  height: 200,
-                  decoration: BoxDecoration(border: Border.all(color: Colors.green)),
-                  child: _remoteRenderer.srcObject != null
-                      ? RTCVideoView(_remoteRenderer)
-                      : const Center(child: Text('Đang chờ kết nối...')),
-                ),
-              ],
-            ),
-          ] else ...[
-            // group: show local preview and grid of remote previews if available
-            Container(
-              height: 220,
-              margin: const EdgeInsets.all(16),
-              decoration: BoxDecoration(border: Border.all(color: Colors.blueAccent)),
-              child: _camOn
-                  ? RTCVideoView(_localRenderer, mirror: true)
-                  : const Center(child: CircularProgressIndicator()),
-            ),
-            if (_remoteRenderers.isNotEmpty)
-              SizedBox(
-                height: 200,
-                child: GridView.count(
-                  crossAxisCount: 2,
-                  children: _remoteRenderers.entries.map((e) {
-                    return Container(
-                      margin: const EdgeInsets.all(6),
-                      decoration: BoxDecoration(border: Border.all(color: Colors.green)),
-                      child: RTCVideoView(e.value),
-                    );
-                  }).toList(),
-                ),
+          Positioned(
+            bottom: 8,
+            left: 8,
+            child: Container(
+              padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              color: Colors.black54,
+              child: Text(
+                isLocal ? 'You' : (username ?? ''),
+                style: TextStyle(color: Colors.white),
               ),
-          ],
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 12),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                IconButton(
-                  icon: Icon(_micOn ? Icons.mic : Icons.mic_off),
-                  onPressed: _toggleMic,
-                  tooltip: _micOn ? 'Tắt mic' : 'Bật mic',
-                ),
-                const SizedBox(width: 24),
-                IconButton(
-                  icon: Icon(_camOn ? Icons.videocam : Icons.videocam_off),
-                  onPressed: _toggleCamera,
-                  tooltip: _camOn ? 'Tắt camera' : 'Bật camera',
-                ),
-              ],
             ),
           ),
         ],

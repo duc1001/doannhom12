@@ -12,9 +12,14 @@ class MyApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Video Call App',
-      theme: ThemeData(primarySwatch: Colors.blue),
+      theme: ThemeData(
+        primarySwatch: Colors.blue,
+        appBarTheme: AppBarTheme(
+          elevation: 1,
+          centerTitle: true,
+        ),
+      ),
       home: LoginScreen(),
-      // Use onGenerateRoute to pass arguments to screens that require parameters
       onGenerateRoute: (settings) {
         switch (settings.name) {
           case '/users':
@@ -23,19 +28,23 @@ class MyApp extends StatelessWidget {
             return MaterialPageRoute(
               builder: (_) => UserListScreen(currentUsername: currentUsername),
             );
+            
           case '/video':
             final args = settings.arguments as Map<String, dynamic>?;
-            final participants = (args?['participants'] as List<dynamic>?)
-                    ?.map((e) => e.toString())
-                    .toList() ??
-                <String>[];
+            final participants = args?['participants'] as List<String>? ?? [];
             final currentUser = args?['currentUser'] as String? ?? '';
+            final roomId = args?['roomId'] as String? ?? '';
+            final isInitiator = args?['isInitiator'] as bool? ?? false;
+            
             return MaterialPageRoute(
               builder: (_) => VideoCallScreen(
-                participants: participants,
                 currentUser: currentUser,
+                participants: participants,
+                roomId: roomId,
+                isInitiator: isInitiator,
               ),
             );
+            
           default:
             return null;
         }

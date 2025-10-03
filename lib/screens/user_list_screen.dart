@@ -1,3 +1,4 @@
+import 'package:doannhom12/call_signaling.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
@@ -24,7 +25,48 @@ class _UserListScreenState extends State<UserListScreen> {
   void initState() {
     super.initState();
     _loadOnlineUsers();
-    _refreshTimer = Timer.periodic(const Duration(seconds: 30), (_) => _loadOnlineUsers());
+    _refreshTimer = Timer.periodic(const Duration(seconds: 1), (_) => _loadOnlineUsers());
+    InAppSignaling().onInvite = (data) {
+      final from = data['from'];
+      final roomId = data['roomId'];
+      
+      showDialog(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => AlertDialog(
+          title: Text('Cuộc gọi đến'),
+          content: Text('$from đang gọi cho bạn từ $roomId'),
+          actions: [
+            TextButton(
+              child: Text('Từ chối'),
+              onPressed: () {
+                InAppSignaling().declineInvite(from, roomId);
+                Navigator.pop(context);
+              },
+            ),
+            ElevatedButton(
+              child: Text('Trả lời'),
+              onPressed: () async{
+                Navigator.pop(context);
+                InAppSignaling().acceptInvite(from, roomId);
+                await Future.delayed(Duration(milliseconds: 500));
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => VideoCallScreen(
+                      currentUser: widget.currentUsername,
+                      participants: [from, widget.currentUsername],
+                      roomId: roomId,
+                      isInitiator: false,
+                    ),
+                  ),
+                );
+              },
+            ),
+          ],
+        ),
+      );
+    };
   }
 
   @override
@@ -78,11 +120,22 @@ class _UserListScreenState extends State<UserListScreen> {
     }
   }
 
-  void _startCall(String target) {
-    Navigator.push(context, MaterialPageRoute(builder: (_) => VideoCallScreen(
-      participants: [widget.currentUsername, target],
-      currentUser: widget.currentUsername,
-    )));
+  void _startCall(String target) async {
+    // Gửi lời mời trước khi tạo VideoCallScreen
+    final roomId = 'room_${DateTime.now().millisecondsSinceEpoch}';
+    InAppSignaling().sendInvite([target], roomId);
+
+    Navigator.push(
+      context, 
+      MaterialPageRoute(
+        builder: (_) => VideoCallScreen(
+          currentUser: widget.currentUsername,
+          participants: [widget.currentUsername, target],
+          roomId: roomId,
+          isInitiator: true,
+        ),
+      ),
+    );
   }
 
   @override

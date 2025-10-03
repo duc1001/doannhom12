@@ -1,3 +1,4 @@
+import 'package:doannhom12/call_signaling.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
@@ -34,7 +35,7 @@ class _LoginScreenState extends State<LoginScreen> {
       if (response.statusCode == 200) {
         final prefs = await SharedPreferences.getInstance();
         await prefs.setString('username', _usernameController.text.trim());
-
+        await InAppSignaling().init(_usernameController.text.trim());
         Navigator.pushReplacement(
           context,
           MaterialPageRoute(

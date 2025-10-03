@@ -6,6 +6,7 @@ const http = require('http');
 const { Server } = require('socket.io');
 const userSockets = new Map();      // username -> socket.id
 const socketUsers = new Map();
+const activeRooms = new Map(); 
 // Middleware
 app.use(express.json());
 app.use(cors());
@@ -45,116 +46,224 @@ const io = new Server(server, { cors: { origin: '*' } });
 
 // socket.io basic handlers
 io.on('connection', (socket) => {
-  console.log('WS client connected', socket.id);
+  console.log('🔌 Client connected:', socket.id);
 
-  socket.on('register_socket', (username) => {
+  // Register user's socket
+  socket.on('register_socket', async (username) => {
     if (!username) return;
+    
+    // Update socket mappings
     userSockets.set(username, socket.id);
     socketUsers.set(socket.id, username);
-    console.log(`Registered socket for ${username} => ${socket.id}`);
-    // mark online in DB (optional safe-update)
-    (async () => {
-      try {
-        const pool = await poolPromise;
-        await pool.request().input('username', sql.NVarChar, username)
-          .query('UPDATE Users SET is_online = 1, last_seen = GETDATE() WHERE username = @username');
-        emitOnlineUsers();
-      } catch (e) { console.error(e); }
-    })();
-  });
-
-  socket.on('invite', (payload) => {
-    // payload: { from, to }  where to is string or array
+    
     try {
-      const { from, to, room } = payload || {};
-      if (!from || !to) return;
-      if (Array.isArray(to)) {
-        to.forEach(u => {
-          const sid = userSockets.get(u);
-          if (sid) io.to(sid).emit('incoming_invite', { from, room: room || null });
-        });
-      } else {
-        const sid = userSockets.get(to);
-        if (sid) io.to(sid).emit('incoming_invite', { from, room: room || null });
-      }
-    } catch (e) { console.error('invite error', e); }
-  });
-
-  socket.on('invite_response', (payload) => {
-    // payload: { from, to, accept, room }
-    try {
-      const { from, to, accept, room } = payload || {};
-      const sid = userSockets.get(to);
-      if (sid) io.to(sid).emit('invite_response', { from, accept, room: room || null });
-    } catch (e) { console.error('invite_response error', e); }
-  });
-
-  // Signaling: offer/answer/ice -> either target user or room
-  ['offer', 'answer', 'ice'].forEach(eventName => {
-    socket.on(eventName, (payload) => {
-      try {
-        // payload: { from, to, data, room? }
-        const { from, to, data, room } = payload || {};
-        if (room) {
-          // broadcast to room (except sender)
-          socket.to(room).emit(eventName, { from, data, room });
-        } else if (to) {
-          const sid = userSockets.get(to);
-          if (sid) io.to(sid).emit(eventName, { from, data });
-        }
-      } catch (e) { console.error(`${eventName} relay error`, e); }
-    });
-  });
-
-  socket.on('join_room', (payload) => {
-    // payload: { username, room }
-    try {
-      const { username, room } = payload || {};
-      if (room) {
-        socket.join(room);
-        console.log(`${username} joined room ${room}`);
-        // optionally broadcast updated room members
-        emitOnlineUsers();
-      }
-    } catch (e) { console.error('join_room error', e); }
-  });
-
-  socket.on('leave_room', (payload) => {
-    const { username, room } = payload || {};
-    if (room) {
-      socket.leave(room);
-      console.log(`${username} left room ${room}`);
-      emitOnlineUsers();
+      const pool = await poolPromise;
+      await pool.request()
+        .input('username', sql.NVarChar, username)
+        .query(`
+          UPDATE Users 
+          SET is_online = 1, last_seen = GETDATE() 
+          WHERE username = @username
+        `);
+      
+      await emitOnlineUsers();
+      console.log(`👤 ${username} registered socket ${socket.id}`);
+    } catch (err) {
+      console.error('Register socket error:', err);
     }
   });
 
+  socket.on('invite', (payload) => {
+    const { from, to, roomId } = payload || {};
+    if (!from || !to || !roomId) return;
+
+    try {
+      // Create/update room info
+      if (!activeRooms.has(roomId)) {
+        activeRooms.set(roomId, new Set([from]));
+      }
+
+      // Send invite to each target user
+      const targets = Array.isArray(to) ? to : [to];
+      targets.forEach(target => {
+        const targetSocketId = userSockets.get(target);
+        if (targetSocketId) {
+          io.to(targetSocketId).emit('incoming_invite', { 
+            from, 
+            roomId,
+            participants: Array.from(activeRooms.get(roomId))
+          });
+        }
+      });
+
+      console.log(`📞 ${from} invited ${targets.join(', ')} to room ${roomId}`);
+    } catch (err) {
+      console.error('Invite error:', err);
+    }
+  });
+
+  // Handle invitation responses
+  socket.on('invite_response', (payload) => {
+    const { from, to, accept, roomId } = payload || {};
+    if (!from || !to || !roomId) return;
+
+    try {
+      const targetSocketId = userSockets.get(to);
+      if (targetSocketId) {
+        if (accept) {
+          activeRooms.get(roomId)?.add(from);
+        }
+        
+        io.to(targetSocketId).emit('invite_response', { 
+          from, 
+          accept, 
+          roomId,
+          participants: Array.from(activeRooms.get(roomId) || [])
+        });
+      }
+
+      console.log(`${from} ${accept ? 'accepted' : 'declined'} invite from ${to} for room ${roomId}`);
+    } catch (err) {
+      console.error('Invite response error:', err);
+    }
+  });
+
+  // Handle WebRTC signaling
+  ['offer', 'answer', 'ice'].forEach(event => {
+    socket.on(event, (payload) => {
+      const { from, to, data, roomId } = payload || {};
+      if (!from || (!to && !roomId) || !data) return;
+
+      try {
+        if (roomId) {
+          // Broadcast to room (except sender)
+          socket.to(roomId).emit(event, { from, data, roomId });
+        } else {
+          // Direct message to specific user
+          const targetSocketId = userSockets.get(to);
+          if (targetSocketId) {
+            io.to(targetSocketId).emit(event, { from, data });
+          }
+        }
+      } catch (err) {
+        console.error(`${event} relay error:`, err);
+      }
+    });
+  });
+
+  // Room management
+  socket.on('join_room', (payload) => {
+    const { username, roomId } = payload || {};
+    if (!username || !roomId) {
+      console.error('❌ Invalid join_room payload:', payload);
+      return;
+    }
+
+    try {
+      // Join socket.io room
+      socket.join(roomId);
+      
+      // Add to active rooms if not exists
+      if (!activeRooms.has(roomId)) {
+        activeRooms.set(roomId, new Set());
+      }
+      activeRooms.get(roomId).add(username);
+      
+      // Get current participants
+      const participants = Array.from(activeRooms.get(roomId));
+      
+      // Notify others in room
+      socket.to(roomId).emit('user_joined', { 
+        username,
+        participants
+      });
+
+      console.log(`➡️ ${username} joined room ${roomId}`);
+      console.log(`👥 Room ${roomId} participants:`, participants);
+    } catch (err) {
+      console.error('❌ Join room error:', err);
+    }
+  });
+
+  socket.on('leave_room', (payload) => {
+    const { username, roomId } = payload || {};
+    if (!username || !roomId) return;
+
+    try {
+      socket.leave(roomId);
+      const room = activeRooms.get(roomId);
+      
+      if (room) {
+        room.delete(username);
+        
+        // Clean up empty rooms
+        if (room.size === 0) {
+          activeRooms.delete(roomId);
+          console.log(`🗑️ Deleted empty room ${roomId}`);
+        } else {
+          // Notify remaining members
+          socket.to(roomId).emit('user_left', { 
+            username,
+            participants: Array.from(room)
+          });
+        }
+      }
+
+      console.log(`⬅️ ${username} left room ${roomId}`);
+    } catch (err) {
+      console.error('❌ Leave room error:', err);
+    }
+  });
+
+  // Handle disconnections
   socket.on('disconnect', async () => {
-    console.log('WS client disconnected', socket.id);
     const username = socketUsers.get(socket.id);
-    if (username) {
+    if (!username) return;
+
+    try {
+      // Clean up socket mappings
       userSockets.delete(username);
       socketUsers.delete(socket.id);
-      try {
-        const pool = await poolPromise;
-        await pool.request().input('username', sql.NVarChar, username)
-          .query('UPDATE Users SET is_online = 0 WHERE username = @username');
-        emitOnlineUsers();
-      } catch (e) { console.error(e); }
+
+      // Update user status in database
+      const pool = await poolPromise;
+      await pool.request()
+        .input('username', sql.NVarChar, username)
+        .query('UPDATE Users SET is_online = 0 WHERE username = @username');
+
+      // Remove from all rooms
+      activeRooms.forEach((participants, roomId) => {
+        if (participants.delete(username)) {
+          socket.to(roomId).emit('user_left', { 
+            username,
+            participants: Array.from(participants)
+          });
+        }
+      });
+
+      await emitOnlineUsers();
+      console.log(`👋 ${username} disconnected`);
+    } catch (err) {
+      console.error('Disconnect cleanup error:', err);
     }
   });
 });
 
-// Helper: emit current online users
+// Helper function to broadcast online users
 async function emitOnlineUsers() {
   try {
     const pool = await poolPromise;
-    const result = await pool.request().query('SELECT username FROM Users WHERE is_online = 1');
+    const result = await pool.request().query(`
+      SELECT username 
+      FROM Users 
+      WHERE is_online = 1 
+      AND DATEDIFF(MINUTE, last_seen, GETDATE()) < 5
+    `);
     io.emit('users_online', result.recordset);
-  } catch (e) {
-    console.error('emitOnlineUsers error:', e);
+  } catch (err) {
+    console.error('Emit online users error:', err);
   }
 }
-
 /* -------------------- Endpoints -------------------- */
 
 // Test
